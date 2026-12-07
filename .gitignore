@@ -1,3 +1,6 @@
 nyancat
 *.o
 *.pyc
+out/
+stage/
+dist/
