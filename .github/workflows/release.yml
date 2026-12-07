@@ -9,7 +9,8 @@
 # Alpine and link statically, so the binaries carry the -musl triple av
 # looks for first; macOS builds natively; Windows is cross-built with MinGW
 # and draws through the console's VT mode. Each job has a time limit, and
-# the release publishes whatever built.
+# the release publishes whatever built. The build script and the Windows
+# cross-build were checked locally (Alpine, mingw-w64-gcc) before tagging.
 
 name: release
 
