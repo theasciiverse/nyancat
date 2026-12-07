@@ -65,10 +65,63 @@
 #include <setjmp.h>
 #include <getopt.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <sys/ioctl.h>
-
-#ifndef TIOCGWINSZ
 #include <termios.h>
+#include <poll.h>
+#include <errno.h>
+#endif
+
+/*
+ * Asciiverse: the player's terminal, put in raw mode while the cat flies
+ * so that any key ends the show, and put back afterwards. These come
+ * before telnet.h, which redefines ECHO.
+ */
+#ifdef _WIN32
+static HANDLE console_in = INVALID_HANDLE_VALUE;
+static HANDLE console_out = INVALID_HANDLE_VALUE;
+static DWORD saved_in_mode, saved_out_mode;
+static int have_saved_modes = 0;
+static void raw_terminal(void) {
+	console_in = GetStdHandle(STD_INPUT_HANDLE);
+	console_out = GetStdHandle(STD_OUTPUT_HANDLE);
+	if (GetConsoleMode(console_in, &saved_in_mode) &&
+	    GetConsoleMode(console_out, &saved_out_mode)) {
+		have_saved_modes = 1;
+		/* keys arrive one by one, Ctrl+C as a key, resizes as events */
+		SetConsoleMode(console_in, ENABLE_WINDOW_INPUT);
+		SetConsoleMode(console_out, saved_out_mode
+			| ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+	}
+	SetConsoleOutputCP(CP_UTF8);
+}
+static void cooked_terminal(void) {
+	if (have_saved_modes) {
+		SetConsoleMode(console_in, saved_in_mode);
+		SetConsoleMode(console_out, saved_out_mode);
+	}
+}
+#else
+static struct termios saved_termios;
+static int have_saved_termios = 0;
+static void raw_terminal(void) {
+	struct termios raw;
+	if (!isatty(STDIN_FILENO) || tcgetattr(STDIN_FILENO, &saved_termios) != 0)
+		return;
+	have_saved_termios = 1;
+	raw = saved_termios;
+	/* no echo, no line editing; ISIG stays, so Ctrl+C is still SIGINT */
+	raw.c_lflag &= ~(ICANON | ECHO);
+	raw.c_cc[VMIN] = 1;
+	raw.c_cc[VTIME] = 0;
+	tcsetattr(STDIN_FILENO, TCSANOW, &raw);
+}
+static void cooked_terminal(void) {
+	if (have_saved_termios)
+		tcsetattr(STDIN_FILENO, TCSANOW, &saved_termios);
+}
 #endif
 
 #ifdef ECHO
@@ -175,12 +228,38 @@ char using_automatic_height = 0;
  * Print escape sequences to return cursor to visible mode
  * and exit the application.
  */
+/*
+ * Asciiverse: signals only raise this flag; the main loop sees it and
+ * finishes, so nothing unsafe runs inside a signal handler.
+ */
+volatile sig_atomic_t quit_requested = 0;
+volatile sig_atomic_t window_resized = 0;
+
+/*
+ * Standalone in a terminal: raw keys, the alternate screen, the title
+ * pushed and popped. Set by start_terminal().
+ */
+int own_terminal = 0;
+
+void start_terminal(void) {
+	own_terminal = 1;
+	raw_terminal();
+	if (set_title) printf("\033[22;0t");   /* save the window title */
+	if (clear_screen) printf("\033[?1049h"); /* alternate screen */
+}
+
 void finish() {
 	if (clear_screen) {
 		printf("\033[?25h\033[0m\033[H\033[2J");
 	} else {
 		printf("\033[0m\n");
 	}
+	if (own_terminal) {
+		if (clear_screen) printf("\033[?1049l");
+		if (set_title) printf("\033[23;0t"); /* and put it back */
+	}
+	fflush(stdout);
+	if (own_terminal) cooked_terminal();
 	exit(0);
 }
 
@@ -190,13 +269,14 @@ void finish() {
  */
 void SIGINT_handler(int sig){
 	(void)sig;
-	finish();
+	quit_requested = 1;
 }
 
 /*
  * Handle the alarm which breaks us off of options
  * handling if we didn't receive a terminal
  */
+#ifndef _WIN32
 void SIGALRM_handler(int sig) {
 	(void)sig;
 	alarm(0);
@@ -210,16 +290,38 @@ void SIGALRM_handler(int sig) {
  */
 void SIGPIPE_handler(int sig) {
 	(void)sig;
-	finish();
+	quit_requested = 1;
 }
 
 void SIGWINCH_handler(int sig) {
 	(void)sig;
-	struct winsize w;
-	ioctl(0, TIOCGWINSZ, &w);
-	terminal_width = w.ws_col;
-	terminal_height = w.ws_row;
+	window_resized = 1;
+}
+#endif
 
+/*
+ * Asciiverse: read the window size (keeping the last one when there is
+ * no answer, as when output is not a terminal) and fit the crop to it.
+ */
+void update_size(void) {
+#ifdef _WIN32
+	CONSOLE_SCREEN_BUFFER_INFO info;
+	if (GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &info)) {
+		int w = info.srWindow.Right - info.srWindow.Left + 1;
+		int h = info.srWindow.Bottom - info.srWindow.Top + 1;
+		if (w > 0 && h > 0) {
+			terminal_width = w;
+			terminal_height = h;
+		}
+	}
+#else
+	struct winsize w;
+	if ((ioctl(STDOUT_FILENO, TIOCGWINSZ, &w) == 0 ||
+	     ioctl(STDIN_FILENO, TIOCGWINSZ, &w) == 0) && w.ws_col > 0 && w.ws_row > 0) {
+		terminal_width = w.ws_col;
+		terminal_height = w.ws_row;
+	}
+#endif
 	if (using_automatic_width) {
 		min_col = (FRAME_WIDTH - terminal_width/2) / 2;
 		max_col = (FRAME_WIDTH + terminal_width/2) / 2;
@@ -229,8 +331,55 @@ void SIGWINCH_handler(int sig) {
 		min_row = (FRAME_HEIGHT - (terminal_height-1)) / 2;
 		max_row = (FRAME_HEIGHT + (terminal_height-1)) / 2;
 	}
+}
 
-	signal(SIGWINCH, SIGWINCH_handler);
+/*
+ * Asciiverse: wait out one frame. In a terminal of our own, any key ends
+ * the show, and so does the terminal going away. Returns 1 to finish.
+ */
+int wait_frame(int delay_ms) {
+	if (!own_terminal) {
+		usleep(1000 * delay_ms);
+		return 0;
+	}
+#ifdef _WIN32
+	DWORD start = GetTickCount();
+	for (;;) {
+		DWORD spent = GetTickCount() - start;
+		if (spent >= (DWORD)delay_ms) return 0;
+		DWORD r = WaitForSingleObject(console_in, delay_ms - spent);
+		if (r == WAIT_TIMEOUT) return 0;
+		if (r != WAIT_OBJECT_0) return 1;
+		INPUT_RECORD rec[32];
+		DWORD n = 0, k;
+		if (!ReadConsoleInputW(console_in, rec, 32, &n)) return 1;
+		for (k = 0; k < n; ++k) {
+			if (rec[k].EventType == KEY_EVENT && rec[k].Event.KeyEvent.bKeyDown) {
+				WORD vk = rec[k].Event.KeyEvent.wVirtualKeyCode;
+				/* a modifier on its own is not a key press */
+				if (vk != VK_SHIFT && vk != VK_CONTROL && vk != VK_MENU &&
+				    vk != VK_LWIN && vk != VK_RWIN && vk != VK_CAPITAL)
+					return 1;
+			}
+			if (rec[k].EventType == WINDOW_BUFFER_SIZE_EVENT) window_resized = 1;
+		}
+		if (window_resized) return 0;
+	}
+#else
+	if (!isatty(STDIN_FILENO)) {
+		usleep(1000 * delay_ms);
+		return 0;
+	}
+	struct pollfd pfd = { STDIN_FILENO, POLLIN, 0 };
+	int r = poll(&pfd, 1, delay_ms);
+	if (r < 0) return errno == EINTR ? 0 : 1; /* a signal: the loop looks at it */
+	if (r == 0) return 0;
+	if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) return 1;
+	char buf[64];
+	ssize_t got = read(STDIN_FILENO, buf, sizeof buf);
+	if (got < 0 && (errno == EINTR || errno == EAGAIN)) return 0;
+	return 1; /* a key, or the terminal is gone */
+#endif
 }
 
 /*
@@ -349,16 +498,18 @@ void usage(char * argv[]) {
 
 int main(int argc, char ** argv) {
 
-	char *term = NULL;
+	/* Asciiverse: volatile, as they must survive the longjmp out of telnet negotiation */
+	char * volatile term = NULL;
 	unsigned int k;
 	int ttype;
-	uint32_t option = 0, done = 0, sb_mode = 0;
+	uint32_t option = 0;
+	volatile uint32_t done = 0, sb_mode = 0;
 	/* Various pieces for the telnet communication */
 	unsigned char  sb[1024] = {0};
-	unsigned short sb_len   = 0;
+	volatile unsigned short sb_len   = 0;
 
 	/* Whether or not to show the MOTD intro */
-	char show_intro = 0;
+	volatile char show_intro = 0;
 	char skip_intro = 0;
 
 	/* Long option names */
@@ -382,7 +533,7 @@ int main(int argc, char ** argv) {
 	};
 
 	/* Time delay in milliseconds */
-	int delay_ms = 90; // Default to original value
+	volatile int delay_ms = 90; // Default to original value
 
 	/* Process arguments */
 	int index, c;
@@ -447,7 +598,16 @@ int main(int argc, char ** argv) {
 		}
 	}
 
+#ifdef _WIN32
 	if (telnet) {
+		fprintf(stderr, "nyancat: telnet mode needs a POSIX system\n");
+		return 1;
+	}
+	(void)sb; (void)sb_len; (void)sb_mode; (void)done;
+	if (0) {
+#else
+	if (telnet) {
+#endif
 		/* Telnet mode */
 
 		/* show_intro is implied unless skip_intro was set */
@@ -470,6 +630,7 @@ int main(int argc, char ** argv) {
 			}
 		}
 
+#ifndef _WIN32
 		/* Set the alarm handler to execute the longjmp */
 		signal(SIGALRM, SIGALRM_handler);
 
@@ -568,16 +729,13 @@ int main(int argc, char ** argv) {
 			}
 		}
 		alarm(0);
+#endif
 	} else {
 		/* We are running standalone, retrieve the
 		 * terminal type from the environment. */
 		term = getenv("TERM");
-
 		/* Also get the number of columns */
-		struct winsize w;
-		ioctl(0, TIOCGWINSZ, &w);
-		terminal_width = w.ws_col;
-		terminal_height = w.ws_row;
+		update_size();
 	}
 
 	/* Default ttype */
@@ -617,10 +775,35 @@ int main(int argc, char ** argv) {
 		}
 	}
 
+	/*
+	 * Asciiverse: in a terminal of our own, believe COLORTERM for 24-bit
+	 * colour, and any TERM ending in 256color for 256 (tmux-256color,
+	 * screen-256color, alacritty's and others fell back to 16 colours).
+	 * A Windows console with no TERM takes 24-bit colour.
+	 */
+	if (!telnet && ttype <= 3) {
+		const char *colorterm = getenv("COLORTERM");
+		if (colorterm && (strstr(colorterm, "truecolor") || strstr(colorterm, "24bit"))) {
+			ttype = 8;
+		} else if (term && strstr(term, "256color")) {
+			ttype = 1;
+		}
+#ifdef _WIN32
+		else if (!term) {
+			ttype = 8;
+		}
+#endif
+	}
+
 	int always_escape = 0; /* Used for text mode */
 
 	/* Accept ^C -> restore cursor */
 	signal(SIGINT, SIGINT_handler);
+	/* Asciiverse: and so do these, rather than leave the cursor hidden */
+	signal(SIGTERM, SIGINT_handler);
+#ifndef _WIN32
+	signal(SIGHUP, SIGINT_handler);
+	signal(SIGQUIT, SIGINT_handler);
 
 	/* Handle loss of stdout */
 	signal(SIGPIPE, SIGPIPE_handler);
@@ -629,6 +812,7 @@ int main(int argc, char ** argv) {
 	if (!telnet) {
 		signal(SIGWINCH, SIGWINCH_handler);
 	}
+#endif
 
 	switch (ttype) {
 		case 1:
@@ -780,6 +964,13 @@ int main(int argc, char ** argv) {
 		using_automatic_height = 1;
 	}
 
+	/* Asciiverse: one write per frame, not one per line */
+	setvbuf(stdout, NULL, _IOFBF, 1 << 16);
+
+	if (!telnet) {
+		start_terminal();
+	}
+
 	/* Attempt to set terminal title */
 	if (set_title) {
 		printf("\033kNyanyanyanyanyanyanya...\033\134");
@@ -846,6 +1037,18 @@ int main(int argc, char ** argv) {
 	char last = 0;      /* Last color index rendered */
 	int y, x;        /* x/y coordinates of what we're drawing */
 	while (playing) {
+		if (quit_requested) {
+			finish();
+		}
+		if (window_resized) {
+			window_resized = 0;
+			update_size();
+#ifndef _WIN32
+		}
+#else
+		}
+		update_size(); /* the console has no SIGWINCH */
+#endif
 		/* Reset cursor */
 		if (clear_screen) {
 			printf("\033[H");
@@ -893,6 +1096,14 @@ int main(int argc, char ** argv) {
 					}
 				}
 			}
+			/*
+			 * Asciiverse: on an odd width the last column was never
+			 * painted; fill the rest of the row with the sky.
+			 */
+			if (!always_escape && colors[','] && (max_col - min_col) * 2 < terminal_width) {
+				printf("%s\033[K", colors[',']);
+				last = ',';
+			}
 			/* End of row, send newline */
 			newline(1);
 		}
@@ -908,6 +1119,11 @@ int main(int argc, char ** argv) {
 			 * call to sprintf or something
 			 */
 			int width = (terminal_width - 29 - nLen) / 2;
+			/* Asciiverse: in a window too narrow for it, a wrapped line scrolled the cat */
+			if (terminal_width < 29 + nLen) {
+				printf("\033[J\033[0m");
+				goto counted;
+			}
 			/* Spit out some spaces so that we're actually centered */
 			while (width > 0) {
 				printf(" ");
@@ -921,6 +1137,7 @@ int main(int argc, char ** argv) {
 			 */
 			printf("\033[1;37mYou have nyaned for %0.0f seconds!\033[J\033[0m", diff);
 		}
+counted:
 		/* Reset the last color so that the escape sequences rewrite */
 		last = 0;
 		/* Update frame count */
@@ -934,7 +1151,10 @@ int main(int argc, char ** argv) {
 			i = 0;
 		}
 		/* Wait */
-		usleep(1000 * delay_ms);
+		fflush(stdout);
+		if (wait_frame(delay_ms)) {
+			finish();
+		}
 	}
 	return 0;
 }
