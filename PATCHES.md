@@ -87,3 +87,9 @@ drew 100 columns in 256 colours.
   and asciinema, joining each frame's chunks into one event with
   `asciiverse/cast-join-frames.py` (from lavat).
 - `LICENSE`: the licence notice from `src/nyancat.c`, word for word.
+
+- Windows ARM64 (aarch64-pc-windows-gnu, v1.5.2+20240419-av.2): the same Windows build,
+  cross-compiled on Linux with llvm-mingw 20261202 (pinned by sha256) beside
+  the x64 MinGW build. No source change.
+- macOS archives in v1.5.2+20240419-av.2 are carried over unchanged from v1.5.2+20240419-av.1 (Mac
+  runners oversubscribed; no Mac-side change).
